@@ -34,6 +34,105 @@ fn check_len(mem_len: usize, data_len: usize, offset: usize) -> OclResult<()> {
     }
 }
 
+/// Checks that a host slice of `host_len` elements of `T` covers every byte
+/// touched by a rectangular host-side transfer, and that the rectangle is
+/// valid, following `clEnqueueReadBufferRect` / `clEnqueueWriteBufferRect`.
+///
+/// `host_origin[0]` and `region[0]` are in elements of `T` (converted to
+/// bytes here, as `ocl-core` does). `host_origin[1..]` and `region[1..]` are
+/// rows and slices. Pitches are in bytes; a pitch of `0` means the default
+/// (`region[0]` bytes for rows, `region[1] * row pitch` for slices).
+fn check_rect_host_len<T>(
+    host_len: usize,
+    host_origin: [usize; 3],
+    region: [usize; 3],
+    host_row_pitch_bytes: usize,
+    host_slc_pitch_bytes: usize,
+) -> OclResult<()> {
+    let err =
+        |msg: String| -> OclResult<()> { Err(format!("ocl::BufferCmd::rect(): {}", msg).into()) };
+    let overflow =
+        || -> OclResult<()> { err("Rectangular transfer size overflows usize.".to_owned()) };
+
+    if region.contains(&0) {
+        return err("Region dimensions must all be non-zero.".to_owned());
+    }
+
+    let elem_size = std::mem::size_of::<T>();
+    let row_bytes = match region[0].checked_mul(elem_size) {
+        Some(v) => v,
+        None => return overflow(),
+    };
+    let row_pitch = if host_row_pitch_bytes == 0 {
+        row_bytes
+    } else {
+        host_row_pitch_bytes
+    };
+    if row_pitch < row_bytes {
+        return err(format!(
+            "Host row pitch ({} bytes) is less than the region row width ({} bytes).",
+            row_pitch, row_bytes
+        ));
+    }
+
+    let min_slc_pitch = match region[1].checked_mul(row_pitch) {
+        Some(v) => v,
+        None => return overflow(),
+    };
+    let slc_pitch = if host_slc_pitch_bytes == 0 {
+        min_slc_pitch
+    } else {
+        host_slc_pitch_bytes
+    };
+    if slc_pitch < min_slc_pitch {
+        return err(format!(
+            "Host slice pitch ({} bytes) is less than region height times row pitch ({} bytes).",
+            slc_pitch, min_slc_pitch
+        ));
+    }
+    if slc_pitch % row_pitch != 0 {
+        return err(format!(
+            "Host slice pitch ({} bytes) is not a multiple of the row pitch ({} bytes).",
+            slc_pitch, row_pitch
+        ));
+    }
+
+    // Byte offset of the first element of the rectangle.
+    let origin = (|| {
+        host_origin[0]
+            .checked_mul(elem_size)?
+            .checked_add(host_origin[1].checked_mul(row_pitch)?)?
+            .checked_add(host_origin[2].checked_mul(slc_pitch)?)
+    })();
+    // One past the last byte of the rectangle.
+    let extent = (|| {
+        (region[2] - 1)
+            .checked_mul(slc_pitch)?
+            .checked_add((region[1] - 1).checked_mul(row_pitch)?)?
+            .checked_add(row_bytes)
+    })();
+    let (origin, extent) = match (origin, extent) {
+        (Some(o), Some(e)) => (o, e),
+        _ => return overflow(),
+    };
+    let end = match origin.checked_add(extent) {
+        Some(v) => v,
+        None => return overflow(),
+    };
+    let host_bytes = match host_len.checked_mul(elem_size) {
+        Some(v) => v,
+        None => return overflow(),
+    };
+    if end > host_bytes {
+        return err(format!(
+            "Host slice is too small for the rectangular transfer: \
+            needs {} bytes, has {} bytes.",
+            end, host_bytes
+        ));
+    }
+    Ok(())
+}
+
 /// A buffer command error.
 #[derive(Debug, thiserror::Error)]
 pub enum BufferCmdError {
@@ -1160,7 +1259,14 @@ where
                             dst_row_pitch_bytes,
                             dst_slc_pitch_bytes,
                         } => {
-                            // TODO: Verify dims given (like `::check_len`).
+                            // Only the host side is checked here; OpenCL validates the buffer side.
+                            check_rect_host_len::<T>(
+                                dst.len(),
+                                dst_origin,
+                                region,
+                                dst_row_pitch_bytes,
+                                dst_slc_pitch_bytes,
+                            )?;
                             unsafe {
                                 core::enqueue_read_buffer_rect(
                                     queue,
@@ -1281,6 +1387,13 @@ where
                         dst_row_pitch_bytes,
                         dst_slc_pitch_bytes,
                     } => unsafe {
+                        check_rect_host_len::<T>(
+                            dst.len(),
+                            dst_origin,
+                            region,
+                            dst_row_pitch_bytes,
+                            dst_slc_pitch_bytes,
+                        )?;
                         core::enqueue_read_buffer_rect(
                             queue,
                             &self.cmd.buffer.obj_core,
@@ -1648,6 +1761,13 @@ where
                         dst_row_pitch_bytes,
                         dst_slc_pitch_bytes,
                     } => unsafe {
+                        check_rect_host_len::<T>(
+                            src.len(),
+                            dst_origin,
+                            region,
+                            dst_row_pitch_bytes,
+                            dst_slc_pitch_bytes,
+                        )?;
                         core::enqueue_write_buffer_rect(
                             queue,
                             &self.cmd.buffer.obj_core,
@@ -1760,6 +1880,13 @@ where
                         dst_row_pitch_bytes,
                         dst_slc_pitch_bytes,
                     } => unsafe {
+                        check_rect_host_len::<T>(
+                            src.len(),
+                            dst_origin,
+                            region,
+                            dst_row_pitch_bytes,
+                            dst_slc_pitch_bytes,
+                        )?;
                         core::enqueue_write_buffer_rect(
                             queue,
                             &self.cmd.buffer.obj_core,
@@ -3057,5 +3184,62 @@ where
         }
 
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod rect_host_len_tests {
+    use super::check_rect_host_len;
+
+    #[test]
+    fn exact_fit_default_pitches() {
+        // Rows of 4 bytes, 2 rows per slice, 2 slices: 4 + 4 + 8 = 16 bytes.
+        assert!(check_rect_host_len::<u8>(16, [0; 3], [4, 2, 2], 0, 0).is_ok());
+        assert!(check_rect_host_len::<u8>(15, [0; 3], [4, 2, 2], 0, 0).is_err());
+    }
+
+    #[test]
+    fn explicit_pitch_exact_and_one_short() {
+        // Row pitch 10, default slice pitch 20: last byte at 10 + 4 = 14.
+        assert!(check_rect_host_len::<u8>(14, [0; 3], [4, 2, 1], 10, 0).is_ok());
+        assert!(check_rect_host_len::<u8>(13, [0; 3], [4, 2, 1], 10, 0).is_err());
+    }
+
+    #[test]
+    fn nonzero_origin_is_counted() {
+        // Origin bytes: 2 + 1 * 10 + 1 * 20 = 32. Extent 14. Total 46.
+        assert!(check_rect_host_len::<u8>(46, [2, 1, 1], [4, 2, 1], 10, 0).is_ok());
+        assert!(check_rect_host_len::<u8>(45, [2, 1, 1], [4, 2, 1], 10, 0).is_err());
+    }
+
+    #[test]
+    fn origin_and_region_x_are_in_elements() {
+        // u32 elements: origin x 1 = 4 bytes, region x 2 = 8 bytes. Total 12.
+        assert!(check_rect_host_len::<u32>(3, [1, 0, 0], [2, 1, 1], 0, 0).is_ok());
+        assert!(check_rect_host_len::<u32>(2, [1, 0, 0], [2, 1, 1], 0, 0).is_err());
+    }
+
+    #[test]
+    fn invalid_rectangles_are_rejected() {
+        // Zero region dimension.
+        assert!(check_rect_host_len::<u8>(100, [0; 3], [4, 0, 1], 0, 0).is_err());
+        // Row pitch smaller than row width.
+        assert!(check_rect_host_len::<u8>(100, [0; 3], [4, 2, 1], 3, 0).is_err());
+        // Slice pitch smaller than region height times row pitch.
+        assert!(check_rect_host_len::<u8>(100, [0; 3], [4, 2, 2], 4, 7).is_err());
+        // Slice pitch not a multiple of the row pitch.
+        assert!(check_rect_host_len::<u8>(100, [0; 3], [4, 2, 2], 4, 9).is_err());
+    }
+
+    #[test]
+    fn overflow_is_an_error_not_a_panic() {
+        // Element size times width overflows usize.
+        assert!(
+            check_rect_host_len::<u32>(usize::MAX, [0; 3], [usize::MAX / 2, 1, 1], 0, 0).is_err()
+        );
+        // Origin times slice pitch overflows usize.
+        assert!(
+            check_rect_host_len::<u8>(usize::MAX, [0, 0, usize::MAX], [1, 1, 1], 1, 2).is_err()
+        );
     }
 }

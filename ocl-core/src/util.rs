@@ -159,15 +159,20 @@ pub unsafe fn bytes_into<T>(vec: Vec<u8>) -> Result<T, UtilError> {
 ///
 /// TODO: Consider using `alloc::heap::reallocate_inplace` equivalent.
 ///
-pub unsafe fn bytes_into_vec<T>(mut vec: Vec<u8>) -> Result<Vec<T>, UtilError> {
+pub unsafe fn bytes_into_vec<T>(vec: Vec<u8>) -> Result<Vec<T>, UtilError> {
     // debug_assert!(vec.len() % mem::size_of::<T>() == 0);
     if vec.len() % mem::size_of::<T>() == 0 {
+        // The allocation cannot be reused: it was made with the alignment of
+        // `u8`, but a `Vec<T>` must free it with the alignment of `T`. Copy
+        // into a freshly allocated `Vec<T>` instead.
         let new_len = vec.len() / mem::size_of::<T>();
-        let new_cap = vec.capacity() / mem::size_of::<T>();
-        let ptr = vec.as_mut_ptr();
-        mem::forget(vec);
-        let mut new_vec: Vec<T> = Vec::from_raw_parts(ptr as *mut T, new_len, new_cap);
-        new_vec.shrink_to_fit();
+        let mut new_vec: Vec<T> = Vec::with_capacity(new_len);
+        ptr::copy(
+            vec.as_ptr(),
+            new_vec.as_mut_ptr() as *mut _ as *mut u8,
+            vec.len(),
+        );
+        new_vec.set_len(new_len);
         Ok(new_vec)
     } else {
         Err(UtilError::BytesIntoVec {
@@ -540,6 +545,37 @@ pub fn print_val_range<T: OclScl>(slice: &[T], every: usize, val_range: Option<(
 #[cfg(test)]
 mod tests {
     // use std::iter;
+
+    #[test]
+    fn bytes_into_vec_reallocates_with_target_alignment() {
+        // Capacity is larger than the length so the original code would
+        // rebuild the allocation with a shrink, which Miri reports as a
+        // layout mismatch (allocated with align 1, freed with align 8).
+        let mut bytes: Vec<u8> = Vec::with_capacity(16);
+        bytes.extend_from_slice(&[0u8; 8]);
+        let vals = unsafe { super::bytes_into_vec::<u64>(bytes).unwrap() };
+        assert_eq!(vals, vec![0u64]);
+    }
+
+    #[test]
+    fn bytes_into_vec_rejects_partial_element() {
+        let bytes: Vec<u8> = vec![0u8; 7];
+        let res = unsafe { super::bytes_into_vec::<u64>(bytes) };
+        assert!(matches!(res, Err(super::UtilError::BytesIntoVec { .. })));
+    }
+
+    #[test]
+    fn context_info_devices_from_bytes_miri_repro() {
+        // Same shape as the reported repro: one null `cl_device_id` in a
+        // 16-byte-capacity buffer.
+        let mut bytes: Vec<u8> = Vec::with_capacity(16);
+        bytes.extend_from_slice(&[0u8; 8]);
+        let info = crate::ContextInfoResult::from_bytes(crate::ContextInfo::Devices, bytes);
+        match info {
+            Ok(crate::ContextInfoResult::Devices(devs)) => assert_eq!(devs.len(), 1),
+            _ => panic!("unexpected result"),
+        }
+    }
 
     #[test]
     fn remove_rebuild() {
